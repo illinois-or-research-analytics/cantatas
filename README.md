@@ -8,6 +8,14 @@ Version 9.0 makes **LadyBugDB**, a compact bidirectional CSR graph store, the on
 
 ## Recent Changelogs
 
+### 9.1.0 (`hkohli/folkvangr-1b-opt`: single-node 1B-node memory & scaling optimizations)
+- **In-place chunked `MergeInEdges`.** Relocates backward CSR rows right-to-left using a fixed ~64 MB staging buffer instead of allocating a full second `bwd_sources_` array (~76 GB peak saved at ~19B edges), followed by deterministic parallel bucketed edge insertion via `ParallelBucketedForEach`.
+- **`float` score cache & pre-export release.** `NodeScoreComponents` now stores 4 x `float` (16 B/node instead of 32 B/node, saving 16 GB at 1B nodes) while candidate weight normalization still accumulates in `double`; `scores_` is released prior to CSV export.
+- **$O(1)$ author retirement & parallel `AgentFactory`.** `AuthorRegistry::NextAuthor` tracks an `active_end_` partition inside each Lotka bucket so retired authors never trigger linear scans after `author_max_lifetime` years, while `AgentFactory::Create` and `EligibleGenerators` run in parallel across OpenMP threads (deterministic per `(run_seed, year, agent_idx)`).
+- **Zero-copy single-rank edge gather & parallel rebuilds.** When running single-process (`WorldSize() == 1`, e.g. on `folkvangr`), `SimulateYear` builds CSR `targets`/`sources` directly from per-thread buffers without intermediate `local_edges`/`all_edges` copies; `ClusterIndex::Rebuild` and `AuthorRegistry::ComputeReputations` scatter in parallel.
+- **Pipelined CSV export.** `ladybug_export.cpp` uses `std::to_chars` for floating-point formatting and overlaps parallel block formatting with a background disk writer thread.
+- **`folkvangr` launch template.** Added [`tools/run_folkvangr.sbatch`](tools/run_folkvangr.sbatch) for single-node 128-core execution on `ccc0417`.
+
 ### 9.0.0 (single graph store, deterministic distributed runs, restartable)
 - **One graph store.** The in-memory `Graph` (a vector per node) is gone. The model reads LadyBugDB: a bidirectional CSR (forward = papers cited, backward = citing papers) plus per-node attribute columns, a cluster index and an author registry. Every MPI rank holds an identical copy and applies every year's new nodes and edges in the same order. Fixes the 8.x multi-rank behavior where each rank simulated against, and rank 0 exported, only part of the new edges.
 - **Deterministic runs.** Each agent draws from its own random stream derived from the run seed, so a run gives the same output on 1, 2 or 8 ranks and with any thread count. Set `random_seed`, or read it from the log.
@@ -80,7 +88,7 @@ Because every agent has its own random stream, the assignment of agents to ranks
 | `src/signal_supervisor.cpp` | Deadline and signal handling |
 
 ### Memory
-Every rank holds the whole graph: about 8 bytes per edge (both directions) plus ~125 bytes per node. With ~19 citations per paper that is roughly 135 GB at 500M nodes and 280 GB at 1B nodes, with peaks about 40% higher while each year's in-edges are merged (~190 GB and ~400 GB). 1B-node runs therefore need 512 GB nodes.
+Every rank holds the whole graph: about 8 bytes per edge (both directions) plus ~105 bytes per node (with `float` score cache). With ~19 citations per paper that is roughly 135 GB steady / ~155 GB peak at 500M nodes and ~265 GB steady / ~295 GB peak at 1B nodes (with in-place chunked `MergeInEdges`), fitting within a single 512 GB node such as `folkvangr` (`ccc0417`, 464,300 MB allocatable).
 
 ---
 

@@ -65,6 +65,47 @@ int main() {
     csr.MergeInEdges(sources, targets);
     Compare(csr, out, in);
   }
+
+  // Large multi-threaded MergeInEdges pass (exercises m >= 65536 parallel path and chunked relocation).
+  {
+    const int large_n = 5000;
+    const int init_edges = 80000;
+    std::uniform_int_distribution<int> lnode(0, large_n - 1);
+    std::vector<int32_t> lsrc(init_edges), ldst(init_edges);
+    std::vector<std::vector<int>> lout(large_n), lin(large_n);
+    for (int e = 0; e < init_edges; ++e) {
+      int a = lnode(gen), b = lnode(gen);
+      lsrc[e] = a;
+      ldst[e] = b;
+      lout[a].push_back(b);
+      lin[b].push_back(a);
+    }
+    BidirectionalCSR lcsr;
+    lcsr.Build(large_n, lsrc, ldst);
+    Compare(lcsr, lout, lin);
+
+    const int batch_nodes = 1000;
+    const int batch_edges = 90000;
+    std::vector<uint64_t> row_ptr(batch_nodes + 1, 0);
+    std::vector<int32_t> targets, sources;
+    lout.resize(large_n + batch_nodes);
+    lin.resize(large_n + batch_nodes);
+    std::uniform_int_distribution<int> lany(0, large_n + batch_nodes - 1);
+    for (int i = 0; i < batch_nodes; ++i) {
+      int k = batch_edges / batch_nodes;
+      for (int j = 0; j < k; ++j) {
+        int t = lany(gen);
+        targets.push_back(t);
+        sources.push_back(large_n + i);
+        lout[large_n + i].push_back(t);
+        lin[t].push_back(large_n + i);
+      }
+      row_ptr[i + 1] = targets.size();
+    }
+    lcsr.AppendRows(batch_nodes, row_ptr, targets);
+    lcsr.MergeInEdges(sources, targets);
+    Compare(lcsr, lout, lin);
+  }
   std::cout << "test_csr passed" << std::endl;
   return 0;
 }

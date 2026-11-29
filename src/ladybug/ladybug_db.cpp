@@ -31,18 +31,22 @@ void ClusterIndex::Rebuild(std::span<const int32_t> cluster_of_node, size_t num_
 
   members_.Clear();
   members_.ResizeUninitialized(total);
+  if (total == 0 || num_clusters == 0) {
+    return;
+  }
+
   Column<uint64_t> cursor;
   cursor.ResizeUninitialized(num_clusters);
-  if (num_clusters > 0) {
-    std::memcpy(cursor.data(), off, num_clusters * sizeof(uint64_t));
-  }
-  // Sequential so each member list is in increasing node order.
-  for (size_t v = 0; v < num_nodes; ++v) {
-    int32_t c = cluster_of_node[v];
-    if (c >= 0) {
-      members_[cursor[c]++] = static_cast<int32_t>(v);
-    }
-  }
+  std::memcpy(cursor.data(), off, num_clusters * sizeof(uint64_t));
+  int32_t *members_ptr = members_.data();
+  uint64_t *cur_ptr = cursor.data();
+
+  ParallelBucketedForEach(
+      num_nodes, num_clusters, 4, [&](size_t v) { return cluster_of_node[v]; },
+      [&](size_t v) {
+        int32_t c = cluster_of_node[v];
+        members_ptr[cur_ptr[c]++] = static_cast<int32_t>(v);
+      });
 }
 
 void LadyBugDB::ReserveFinalSize(size_t nodes_hint, uint64_t edges_hint) {

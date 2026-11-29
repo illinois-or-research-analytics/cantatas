@@ -1,5 +1,8 @@
 #include "agent_factory.h"
+#include "ladybug/ladybug_parallel.h"
 #include "rng.h"
+
+#include <omp.h>
 
 #include <algorithm>
 #include <cmath>
@@ -51,21 +54,78 @@ std::vector<int32_t> AgentFactory::EligibleGenerators(const ladybug::LadyBugDB &
   // intersection of the top in_degree_threshold% by in-degree and the top
   // fitness_threshold% by fitness (seeds count as maximum fitness).
   const size_t n = db.NumGraphNodes();
-  std::vector<std::pair<double, int32_t>> by_degree, by_fitness;
   const bool early = (year - db.meta.start_year) <= config_.recency_threshold;
-  for (size_t i = n; i-- > 0;) {
-    int32_t v = static_cast<int32_t>(i);
-    int pub = db.nodes.year[v];
-    if (year - pub > config_.recency_threshold) {
-      if (early) continue;
-      break;
+  size_t lo = 0;
+  if (!early) {
+    // Agents added after start_year are in non-decreasing publication-year order,
+    // and early=false guarantees year - seed_year > recency_threshold for seeds
+    // whose year <= start_year - 1. Scan backwards only as far as recent nodes.
+    size_t i = n;
+    while (i-- > 0) {
+      if (year - db.nodes.year[i] > config_.recency_threshold) {
+        lo = i + 1;
+        break;
+      }
     }
-    by_degree.emplace_back(db.csr.InDegree(v), v);
-    double fit = (db.nodes.type[v] == static_cast<uint8_t>(ladybug::NodeType::Seed) && early)
-                     ? config_.fitness_value_max
-                     : FitnessAt(pub, db.nodes.fitness_lag[v], db.nodes.fitness_peak[v],
-                                 db.nodes.fitness_duration[v], year, kFitnessDecayAlpha);
-    by_fitness.emplace_back(fit, v);
+  }
+  const size_t span = n - lo;
+  if (span == 0) {
+    return {};
+  }
+
+  std::vector<std::pair<double, int32_t>> by_degree, by_fitness;
+  if (!early) {
+    by_degree.resize(span);
+    by_fitness.resize(span);
+#pragma omp parallel for schedule(static)
+    for (size_t k = 0; k < span; ++k) {
+      int32_t v = static_cast<int32_t>(lo + k);
+      int pub = db.nodes.year[v];
+      by_degree[k] = {static_cast<double>(db.csr.InDegree(v)), v};
+      double fit = FitnessAt(pub, db.nodes.fitness_lag[v], db.nodes.fitness_peak[v],
+                             db.nodes.fitness_duration[v], year, kFitnessDecayAlpha);
+      by_fitness[k] = {fit, v};
+    }
+  } else {
+    const int threads = omp_get_max_threads();
+    std::vector<size_t> tcounts(static_cast<size_t>(threads) + 1, 0);
+#pragma omp parallel num_threads(threads)
+    {
+      const size_t tid = static_cast<size_t>(omp_get_thread_num());
+      const size_t start = lo + (span * tid) / static_cast<size_t>(threads);
+      const size_t end = lo + (span * (tid + 1)) / static_cast<size_t>(threads);
+      size_t c = 0;
+      for (size_t idx = start; idx < end; ++idx) {
+        if (year - db.nodes.year[idx] <= config_.recency_threshold) ++c;
+      }
+      tcounts[tid + 1] = c;
+    }
+    for (int t = 0; t < threads; ++t) tcounts[t + 1] += tcounts[t];
+    const size_t total = tcounts[threads];
+    if (total == 0) {
+      return {};
+    }
+    by_degree.resize(total);
+    by_fitness.resize(total);
+#pragma omp parallel num_threads(threads)
+    {
+      const size_t tid = static_cast<size_t>(omp_get_thread_num());
+      const size_t start = lo + (span * tid) / static_cast<size_t>(threads);
+      const size_t end = lo + (span * (tid + 1)) / static_cast<size_t>(threads);
+      size_t write = tcounts[tid];
+      for (size_t idx = start; idx < end; ++idx) {
+        int32_t v = static_cast<int32_t>(idx);
+        int pub = db.nodes.year[v];
+        if (year - pub > config_.recency_threshold) continue;
+        by_degree[write] = {static_cast<double>(db.csr.InDegree(v)), v};
+        double fit = (db.nodes.type[v] == static_cast<uint8_t>(ladybug::NodeType::Seed))
+                         ? config_.fitness_value_max
+                         : FitnessAt(pub, db.nodes.fitness_lag[v], db.nodes.fitness_peak[v],
+                                     db.nodes.fitness_duration[v], year, kFitnessDecayAlpha);
+        by_fitness[write] = {fit, v};
+        ++write;
+      }
+    }
   }
   if (by_degree.empty()) {
     return {};
@@ -100,7 +160,6 @@ void AgentFactory::Create(ladybug::LadyBugDB &db, int32_t year, int32_t count, u
   }
   rng::SeedThread(run_seed, rng::Stream::AgentCreation, static_cast<uint64_t>(year));
   pcg32 &g = rng::Thread();
-  std::uniform_real_distribution<double> unit(0.0, 1.0);
 
   // Same-year sources: floor(count * same_year_citations) distinct agents.
   size_t num_sources = static_cast<size_t>(std::floor(count * config_.same_year_citations));
@@ -116,6 +175,12 @@ void AgentFactory::Create(ladybug::LadyBugDB &db, int32_t year, int32_t count, u
     }
   }
 
+  // Sequential Lotka's-law author assignment (now O(1) per agent).
+  for (int32_t i = 0; i < count; ++i) {
+    batch.author[i] = db.authors.NextAuthor(year, g);
+  }
+  batch.next_author_id = db.authors.NumAuthors();
+
   std::vector<int32_t> eligible;
   if (config_.non_random_generator_probability > 0) {
     eligible = EligibleGenerators(db, year);
@@ -123,15 +188,18 @@ void AgentFactory::Create(ladybug::LadyBugDB &db, int32_t year, int32_t count, u
 
   const bool fixed_weights = config_.preferential_weight != -1 && config_.fitness_weight != -1 &&
                              config_.num_authors_weight != -1 && config_.author_reputation_weight != -1;
-  std::uniform_int_distribution<size_t> pick_out(0, out_degree_bag_.size() - 1);
-  std::uniform_int_distribution<size_t> pick_authors(0, num_authors_bag_.size() - 1);
-  std::uniform_int_distribution<int> pick_lag(config_.fitness_lag_duration_min, config_.fitness_lag_duration_max);
-  std::uniform_int_distribution<int> pick_duration(config_.fitness_peak_duration_min,
-                                                   config_.fitness_peak_duration_max);
-  std::uniform_int_distribution<int32_t> pick_any(0, batch.first_id - 1);
   const double a1 = kFitnessAlpha + 1;
+  const double min_fit_a1 = std::pow(config_.fitness_value_min, a1);
+  const double fit_range_a1 = std::pow(config_.fitness_value_max, a1) - min_fit_a1;
+  const bool have_eligible = !eligible.empty();
 
+#pragma omp parallel for schedule(static, 4096)
   for (int32_t i = 0; i < count; ++i) {
+    rng::SeedThread(run_seed, rng::Stream::AgentCreationAttr, static_cast<uint64_t>(year),
+                    static_cast<uint64_t>(i));
+    pcg32 &ag = rng::Thread();
+    std::uniform_real_distribution<double> unit(0.0, 1.0);
+
     // Preference weights: fixed from the config, or four uniforms normalized.
     double w[4];
     if (fixed_weights) {
@@ -140,7 +208,7 @@ void AgentFactory::Create(ladybug::LadyBugDB &db, int32_t year, int32_t count, u
       w[2] = config_.num_authors_weight;
       w[3] = config_.author_reputation_weight;
     } else {
-      for (double &x : w) x = unit(g);
+      for (double &x : w) x = unit(ag);
     }
     double sum = w[0] + w[1] + w[2] + w[3];
     batch.pa_weight[i] = w[0] / sum;
@@ -151,33 +219,36 @@ void AgentFactory::Create(ladybug::LadyBugDB &db, int32_t year, int32_t count, u
     if (!config_.use_alpha) {
       batch.alpha[i] = -1;
     } else if (config_.alpha == -1) {
-      batch.alpha[i] = std::round(unit(g) * 1000.0) / 1000.0;
+      batch.alpha[i] = std::round(unit(ag) * 1000.0) / 1000.0;
     } else if (config_.minimum_alpha > 0) {
-      batch.alpha[i] = std::uniform_real_distribution<double>(config_.minimum_alpha, 1.0)(g);
+      batch.alpha[i] = std::uniform_real_distribution<double>(config_.minimum_alpha, 1.0)(ag);
     } else {
       batch.alpha[i] = config_.alpha;
     }
 
-    batch.out_degree[i] = out_degree_bag_[pick_out(g)];
-    batch.fitness_lag[i] = pick_lag(g);
-    double base_left = (std::pow(config_.fitness_value_max, a1) - std::pow(config_.fitness_value_min, a1)) * unit(g);
-    double base_right = std::pow(config_.fitness_value_min, a1);
-    batch.fitness_peak[i] = static_cast<int32_t>(std::pow(base_left + base_right, 1.0 / a1));
-    batch.fitness_duration[i] = pick_duration(g);
-    batch.num_authors[i] = num_authors_bag_[pick_authors(g)];
+    std::uniform_int_distribution<size_t> pick_out(0, out_degree_bag_.size() - 1);
+    std::uniform_int_distribution<size_t> pick_authors(0, num_authors_bag_.size() - 1);
+    std::uniform_int_distribution<int> pick_lag(config_.fitness_lag_duration_min,
+                                                config_.fitness_lag_duration_max);
+    std::uniform_int_distribution<int> pick_duration(config_.fitness_peak_duration_min,
+                                                     config_.fitness_peak_duration_max);
+    std::uniform_int_distribution<int32_t> pick_any(0, batch.first_id - 1);
 
-    batch.author[i] = db.authors.NextAuthor(year, g);
+    batch.out_degree[i] = out_degree_bag_[pick_out(ag)];
+    batch.fitness_lag[i] = pick_lag(ag);
+    batch.fitness_peak[i] = static_cast<int32_t>(std::pow(fit_range_a1 * unit(ag) + min_fit_a1, 1.0 / a1));
+    batch.fitness_duration[i] = pick_duration(ag);
+    batch.num_authors[i] = num_authors_bag_[pick_authors(ag)];
 
-    double draw = unit(g);
+    double draw = unit(ag);
     int32_t generator;
-    if (draw < config_.non_random_generator_probability && !eligible.empty()) {
+    if (draw < config_.non_random_generator_probability && have_eligible) {
       std::uniform_int_distribution<size_t> pick_eligible(0, eligible.size() - 1);
-      generator = eligible[pick_eligible(g)];
+      generator = eligible[pick_eligible(ag)];
     } else {
-      generator = pick_any(g);
+      generator = pick_any(ag);
     }
     batch.generator[i] = generator;
     batch.cluster[i] = db.nodes.cluster[generator];
   }
-  batch.next_author_id = db.authors.NumAuthors();
 }

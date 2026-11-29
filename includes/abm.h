@@ -44,6 +44,9 @@ private:
   void ComputeScores(int32_t year, size_t num_nodes);
   void ApplyYear(const AgentBatch &batch, const std::vector<int32_t> &edges,
                  const std::vector<int32_t> &sampled_sizes, const std::vector<int32_t> &fully_random);
+  void ApplyYearCSR(const AgentBatch &batch, const std::vector<uint64_t> &row_ptr,
+                    const std::vector<int32_t> &sources, const std::vector<int32_t> &targets,
+                    const std::vector<int32_t> &sampled_sizes, const std::vector<int32_t> &fully_random);
   void WriteCheckpoint(const char *reason);
   double EstimatedSnapshotSeconds() const;
   double EstimatedExportSeconds() const;

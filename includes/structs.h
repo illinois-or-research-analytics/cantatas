@@ -3,14 +3,14 @@
 
 #include <span>
 
-// Per-node preference components for the current year. The values are not
-// normalized globally: each candidate set is renormalized when it is scored,
-// so a global normalization would cancel out.
-struct alignas(32) NodeScoreComponents {
-  double pa = 0.0;  // preferential attachment (in-degree)
-  double fit = 0.0; // fitness
-  double na = 0.0;  // number of authors
-  double ar = 0.0;  // author reputation (h-index)
+// Per-node preference components for the current year. Values are stored as
+// float (16 bytes/node vs 32 bytes/node for double, saving 16 GB at 1B nodes)
+// while candidate normalization accumulates in double.
+struct alignas(16) NodeScoreComponents {
+  float pa = 0.0f;  // preferential attachment (in-degree)
+  float fit = 0.0f; // fitness
+  float na = 0.0f;  // number of authors
+  float ar = 0.0f;  // author reputation (h-index)
 };
 
 struct NodeMetrics {

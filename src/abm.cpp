@@ -1,6 +1,7 @@
 #include "abm.h"
 #include "citation_engine.h"
 #include "hash_set.h"
+#include "ladybug/ladybug_parallel.h"
 #include "rng.h"
 
 #include <omp.h>
@@ -32,10 +33,16 @@ enum Stage { kRetrieve, kSameYear, kBin, kNeighborhood, kRandom, kRecord, kNumSt
 const char *kStageLabels[kNumStages] = {"retrieve neighborhood", "make same year citations", "bin neighborhood",
                                         "make neighborhood citations", "make random citations", "record edges"};
 
-// Recency bins of one cluster's members (all members predate the current year).
+// Recency bins of one cluster's members stored contiguously (all predate current year).
 struct ClusterBins {
-  std::vector<std::vector<int>> bins;
+  std::vector<int32_t> nodes;
+  std::vector<size_t> bin_offsets;
   int historical_size = 0;
+
+  std::span<const int32_t> Bin(int b) const noexcept {
+    return {nodes.data() + bin_offsets[b], bin_offsets[b + 1] - bin_offsets[b]};
+  }
+  size_t BinSize(int b) const noexcept { return bin_offsets[b + 1] - bin_offsets[b]; }
 };
 
 } // namespace
@@ -163,7 +170,7 @@ void ABM::ComputeScores(int32_t year, size_t num_nodes) {
   scores_.ResizeUninitialized(num_nodes);
   const double gamma = config_.attachment_exponent;
   const ladybug::NodeColumns &n = db_.nodes;
-  auto score = [gamma](double x) { return std::max(std::pow(x, gamma), 1.0) + 1; };
+  auto score = [gamma](double x) { return static_cast<float>(std::max(std::pow(x, gamma), 1.0) + 1.0); };
 #pragma omp parallel for schedule(static)
   for (size_t i = 0; i < num_nodes; ++i) {
     const int32_t v = static_cast<int32_t>(i);
@@ -197,25 +204,30 @@ void ABM::SimulateYear(int32_t year) {
 
   // Node rows for the new agents (their graph rows are added after the year).
   ladybug::NodeColumns &n = db_.nodes;
+  const size_t old_n = n.size();
+  const size_t new_n = old_n + static_cast<size_t>(batch.count);
+  n.ForEach([&](const char *, auto &column) { column.ResizeUninitialized(new_n); });
+#pragma omp parallel for schedule(static)
   for (int32_t i = 0; i < batch.count; ++i) {
-    n.year.PushBack(static_cast<int16_t>(year));
-    n.type.PushBack(static_cast<uint8_t>(ladybug::NodeType::Agent));
-    n.cluster.PushBack(batch.cluster[i]);
-    n.author.PushBack(batch.author[i]);
-    n.num_authors.PushBack(batch.num_authors[i]);
-    n.fitness_lag.PushBack(batch.fitness_lag[i]);
-    n.fitness_peak.PushBack(batch.fitness_peak[i]);
-    n.fitness_duration.PushBack(batch.fitness_duration[i]);
-    n.generator.PushBack(batch.generator[i]);
-    n.alpha.PushBack(static_cast<float>(batch.alpha[i]));
-    n.pa_weight.PushBack(static_cast<float>(batch.pa_weight[i]));
-    n.fit_weight.PushBack(static_cast<float>(batch.fit_weight[i]));
-    n.num_authors_weight.PushBack(static_cast<float>(batch.num_authors_weight[i]));
-    n.author_reputation_weight.PushBack(static_cast<float>(batch.author_reputation_weight[i]));
-    n.assigned_out_degree.PushBack(batch.out_degree[i]);
-    n.sampled_neighborhood_size.PushBack(-1);
-    n.fully_random_citations.PushBack(-1);
-    n.initial_author_reputation.PushBack(-1);
+    const size_t idx = old_n + static_cast<size_t>(i);
+    n.year[idx] = static_cast<int16_t>(year);
+    n.type[idx] = static_cast<uint8_t>(ladybug::NodeType::Agent);
+    n.cluster[idx] = batch.cluster[i];
+    n.author[idx] = batch.author[i];
+    n.num_authors[idx] = batch.num_authors[i];
+    n.fitness_lag[idx] = batch.fitness_lag[i];
+    n.fitness_peak[idx] = batch.fitness_peak[i];
+    n.fitness_duration[idx] = batch.fitness_duration[i];
+    n.generator[idx] = batch.generator[i];
+    n.alpha[idx] = static_cast<float>(batch.alpha[i]);
+    n.pa_weight[idx] = static_cast<float>(batch.pa_weight[i]);
+    n.fit_weight[idx] = static_cast<float>(batch.fit_weight[i]);
+    n.num_authors_weight[idx] = static_cast<float>(batch.num_authors_weight[i]);
+    n.author_reputation_weight[idx] = static_cast<float>(batch.author_reputation_weight[i]);
+    n.assigned_out_degree[idx] = batch.out_degree[i];
+    n.sampled_neighborhood_size[idx] = -1;
+    n.fully_random_citations[idx] = -1;
+    n.initial_author_reputation[idx] = -1;
   }
 
   // 2. Scores of the existing papers for this year.
@@ -225,9 +237,15 @@ void ABM::SimulateYear(int32_t year) {
 
   // 3. This rank's agents, and recency bins of their clusters.
   std::vector<int32_t> local;
-  local.reserve(batch.count / std::max(1, coordinator_.WorldSize()) + 16);
-  for (int32_t i = 0; i < batch.count; ++i) {
-    if (partitioner_.IsLocal(batch.cluster[i], batch.first_id + i)) local.push_back(i);
+  if (!coordinator_.Enabled()) {
+    local.resize(static_cast<size_t>(batch.count));
+#pragma omp parallel for schedule(static)
+    for (int32_t i = 0; i < batch.count; ++i) local[i] = i;
+  } else {
+    local.reserve(batch.count / std::max(1, coordinator_.WorldSize()) + 16);
+    for (int32_t i = 0; i < batch.count; ++i) {
+      if (partitioner_.IsLocal(batch.cluster[i], batch.first_id + i)) local.push_back(i);
+    }
   }
   logger_.Value(year, "Rank " + std::to_string(coordinator_.Rank()) + " agents", static_cast<long long>(local.size()));
 
@@ -246,12 +264,24 @@ void ABM::SimulateYear(int32_t year) {
 #pragma omp parallel for schedule(dynamic, 64)
     for (size_t s = 0; s < active.size(); ++s) {
       ClusterBins &cb = cluster_bins[s];
-      cb.bins.assign(search_.num_bins, {});
-      for (int32_t node : db_.clusters.Members(active[s])) {
+      auto members = db_.clusters.Members(active[s]);
+      cb.bin_offsets.assign(static_cast<size_t>(search_.num_bins) + 1, 0);
+      for (int32_t node : members) {
         int bin = search_.GetBinIndex(db_, node, year);
         if (bin >= 0 && bin < search_.num_bins) {
-          cb.bins[bin].push_back(node);
+          cb.bin_offsets[static_cast<size_t>(bin) + 1]++;
           cb.historical_size++;
+        }
+      }
+      for (int b = 0; b < search_.num_bins; ++b) {
+        cb.bin_offsets[static_cast<size_t>(b) + 1] += cb.bin_offsets[b];
+      }
+      cb.nodes.resize(static_cast<size_t>(cb.historical_size));
+      std::vector<size_t> write_pos(cb.bin_offsets.begin(), cb.bin_offsets.begin() + search_.num_bins);
+      for (int32_t node : members) {
+        int bin = search_.GetBinIndex(db_, node, year);
+        if (bin >= 0 && bin < search_.num_bins) {
+          cb.nodes[write_pos[bin]++] = node;
         }
       }
     }
@@ -260,7 +290,15 @@ void ABM::SimulateYear(int32_t year) {
 
   // 4. Simulate this rank's agents.
   const int num_threads = omp_get_max_threads();
-  std::vector<std::vector<int32_t>> thread_edges(num_threads);
+  const bool single_rank = !coordinator_.Enabled();
+  struct AgentSlice {
+    int32_t idx;
+    uint32_t len;
+  };
+  std::vector<std::vector<int32_t>> thread_edges(single_rank ? 0 : num_threads);
+  std::vector<std::vector<int32_t>> thread_targets(single_rank ? num_threads : 0);
+  std::vector<std::vector<AgentSlice>> thread_slices(single_rank ? num_threads : 0);
+  std::vector<uint64_t> direct_row_ptr(single_rank ? static_cast<size_t>(batch.count) + 1 : 0, 0);
   std::vector<std::array<long long, kNumStages>> thread_stage_ms(num_threads);
   for (auto &a : thread_stage_ms) a.fill(0);
   std::vector<int32_t> sampled_sizes(batch.count, -1);
@@ -273,7 +311,9 @@ void ABM::SimulateYear(int32_t year) {
 #pragma omp parallel
   {
     const int tid = omp_get_thread_num();
-    std::vector<int32_t> &edges_out = thread_edges[tid];
+    std::vector<int32_t> *edges_out = single_rank ? nullptr : &thread_edges[tid];
+    std::vector<int32_t> *targets_out = single_rank ? &thread_targets[tid] : nullptr;
+    std::vector<AgentSlice> *slices_out = single_rank ? &thread_slices[tid] : nullptr;
     auto &stage_ms = thread_stage_ms[tid];
     std::vector<int> citations(citation_capacity);
     std::vector<std::vector<int>> n_hop_map(3);
@@ -380,7 +420,7 @@ void ABM::SimulateYear(int32_t year) {
           if (fastpath && d == 1) {
             sampled_sizes[i] += static_cast<int32_t>(hop1_size);
             bin_sizes.assign(search_.num_bins, 0);
-            for (int b = 0; b < search_.num_bins; ++b) bin_sizes[b] = static_cast<int>(cb->bins[b].size());
+            for (int b = 0; b < search_.num_bins; ++b) bin_sizes[b] = static_cast<int>(cb->BinSize(b));
             excluded_nodes.clear();
             auto exclude = [&](int node) {
               int b = search_.GetBinIndex(db_, node, year);
@@ -396,7 +436,7 @@ void ABM::SimulateYear(int32_t year) {
             stage(kBin);
             std::vector<int> per_bin = search_.BinOutdegrees(bin_sizes, quota, binned_recency_probabilities_);
             auto candidates = [&](int b) -> std::span<const int> {
-              const std::vector<int> &full = cb->bins[b];
+              std::span<const int> full = cb->Bin(b);
               if (bin_sizes[b] >= static_cast<int>(full.size())) return full;
               scratch_bin.clear();
               for (int node : full) {
@@ -443,15 +483,25 @@ void ABM::SimulateYear(int32_t year) {
 
       // Edges: the generator first, then each distinct citation.
       unique_cited.Clear();
-      if (unique_cited.Insert(generator)) {
-        edges_out.push_back(agent);
-        edges_out.push_back(generator);
-      }
-      for (int j = 0; j < num_cited; ++j) {
-        if (unique_cited.Insert(citations[j])) {
-          edges_out.push_back(agent);
-          edges_out.push_back(citations[j]);
+      uint32_t written = 0;
+      auto emit = [&](int32_t target) {
+        if (unique_cited.Insert(target)) {
+          if (single_rank) {
+            targets_out->push_back(target);
+          } else {
+            edges_out->push_back(agent);
+            edges_out->push_back(target);
+          }
+          ++written;
         }
+      };
+      emit(generator);
+      for (int j = 0; j < num_cited; ++j) {
+        emit(citations[j]);
+      }
+      if (single_rank) {
+        slices_out->push_back({i, written});
+        direct_row_ptr[static_cast<size_t>(i)] = written;
       }
       stage(kRecord);
     }
@@ -463,57 +513,97 @@ void ABM::SimulateYear(int32_t year) {
     logger_.Value(year, kStageLabels[s], total);
   }
 
-  // 5. Gather every rank's citations and diagnostics on every rank.
-  std::vector<int32_t> local_edges;
-  {
-    size_t total = 0;
-    for (const auto &e : thread_edges) total += e.size();
-    local_edges.reserve(total);
-    for (auto &e : thread_edges) {
-      local_edges.insert(local_edges.end(), e.begin(), e.end());
-      std::vector<int32_t>().swap(e);
+  // 5. Gather citations (single-rank builds targets/sources directly with zero copy).
+  if (single_rank) {
+    const size_t total_edges = static_cast<size_t>(
+        ladybug::ExclusiveScanInPlace(direct_row_ptr.data(), static_cast<size_t>(batch.count) + 1));
+    std::vector<int32_t> targets(total_edges);
+    std::vector<int32_t> sources(total_edges);
+#pragma omp parallel for schedule(static, 1) num_threads(num_threads)
+    for (int tid = 0; tid < num_threads; ++tid) {
+      size_t local_pos = 0;
+      const auto &t_targets = thread_targets[tid];
+      for (const AgentSlice &sl : thread_slices[tid]) {
+        const size_t dst_start = static_cast<size_t>(direct_row_ptr[sl.idx]);
+        const int32_t src = batch.first_id + sl.idx;
+        for (uint32_t e = 0; e < sl.len; ++e) {
+          targets[dst_start + e] = t_targets[local_pos + e];
+          sources[dst_start + e] = src;
+        }
+        local_pos += sl.len;
+      }
+      std::vector<int32_t>().swap(thread_targets[tid]);
+      std::vector<AgentSlice>().swap(thread_slices[tid]);
     }
-  }
-  std::vector<int32_t> all_edges;
-  coordinator_.AllgatherInts(local_edges, all_edges);
-  std::vector<int32_t>().swap(local_edges);
-  coordinator_.AllreduceMaxInts(sampled_sizes);
-  coordinator_.AllreduceMaxInts(fully_random);
-  logger_.Lap(year, "Gather new citations");
-  logger_.Value(year, "New citations", static_cast<long long>(all_edges.size() / 2));
+    logger_.Lap(year, "Gather new citations");
+    logger_.Value(year, "New citations", static_cast<long long>(total_edges));
+    ApplyYearCSR(batch, direct_row_ptr, sources, targets, sampled_sizes, fully_random);
+  } else {
+    std::vector<int32_t> local_edges;
+    {
+      size_t total = 0;
+      for (const auto &e : thread_edges) total += e.size();
+      local_edges.reserve(total);
+      for (auto &e : thread_edges) {
+        local_edges.insert(local_edges.end(), e.begin(), e.end());
+        std::vector<int32_t>().swap(e);
+      }
+    }
+    std::vector<int32_t> all_edges;
+    coordinator_.AllgatherInts(local_edges, all_edges);
+    std::vector<int32_t>().swap(local_edges);
+    coordinator_.AllreduceMaxInts(sampled_sizes);
+    coordinator_.AllreduceMaxInts(fully_random);
+    logger_.Lap(year, "Gather new citations");
+    logger_.Value(year, "New citations", static_cast<long long>(all_edges.size() / 2));
 
-  // 6. Apply the year to the graph, identically on every rank.
-  ApplyYear(batch, all_edges, sampled_sizes, fully_random);
+    // 6. Apply the year to the graph, identically on every rank.
+    ApplyYear(batch, all_edges, sampled_sizes, fully_random);
+  }
 }
 
 void ABM::ApplyYear(const AgentBatch &batch, const std::vector<int32_t> &edges,
                     const std::vector<int32_t> &sampled_sizes, const std::vector<int32_t> &fully_random) {
-  const int32_t year = batch.year;
   const size_t count = static_cast<size_t>(batch.count);
   const size_t m = edges.size() / 2;
 
   // Group by citing agent; each agent's own order is kept.
   std::vector<uint64_t> row_ptr(count + 1, 0);
+  uint64_t *rp = row_ptr.data();
+#pragma omp parallel for schedule(static)
   for (size_t e = 0; e < m; ++e) {
-    row_ptr[static_cast<size_t>(edges[2 * e] - batch.first_id) + 1]++;
+    size_t idx = static_cast<size_t>(edges[2 * e] - batch.first_id);
+    __atomic_fetch_add(&rp[idx], 1, __ATOMIC_RELAXED);
   }
-  for (size_t i = 0; i < count; ++i) row_ptr[i + 1] += row_ptr[i];
+  ladybug::ExclusiveScanInPlace(rp, count + 1);
+
   std::vector<int32_t> targets(m), sources(m);
-  {
-    std::vector<uint64_t> cursor(row_ptr.begin(), row_ptr.end() - 1);
-    for (size_t e = 0; e < m; ++e) {
-      size_t i = static_cast<size_t>(edges[2 * e] - batch.first_id);
-      size_t pos = cursor[i]++;
-      targets[pos] = edges[2 * e + 1];
-      sources[pos] = edges[2 * e];
-    }
-  }
+  std::vector<uint64_t> cursor(row_ptr.begin(), row_ptr.begin() + count);
+  uint64_t *cur = cursor.data();
+  ladybug::ParallelBucketedForEach(
+      m, count, 4, [&](size_t e) { return edges[2 * e] - batch.first_id; },
+      [&](size_t e) {
+        size_t i = static_cast<size_t>(edges[2 * e] - batch.first_id);
+        size_t pos = cur[i]++;
+        targets[pos] = edges[2 * e + 1];
+        sources[pos] = edges[2 * e];
+      });
+  ApplyYearCSR(batch, row_ptr, sources, targets, sampled_sizes, fully_random);
+}
+
+void ABM::ApplyYearCSR(const AgentBatch &batch, const std::vector<uint64_t> &row_ptr,
+                       const std::vector<int32_t> &sources, const std::vector<int32_t> &targets,
+                       const std::vector<int32_t> &sampled_sizes, const std::vector<int32_t> &fully_random) {
+  const int32_t year = batch.year;
+  const size_t count = static_cast<size_t>(batch.count);
+
   db_.csr.AppendRows(count, row_ptr, targets);
   logger_.Lap(year, "Append new rows");
   db_.csr.MergeInEdges(sources, targets);
   logger_.Lap(year, "Merge in-edges");
 
   ladybug::NodeColumns &n = db_.nodes;
+#pragma omp parallel for schedule(static)
   for (size_t i = 0; i < count; ++i) {
     size_t v = static_cast<size_t>(batch.first_id) + i;
     n.sampled_neighborhood_size[v] = std::max(0, sampled_sizes[i]);
@@ -522,6 +612,7 @@ void ABM::ApplyYear(const AgentBatch &batch, const std::vector<int32_t> &edges,
   db_.RebuildClusterIndex();
   logger_.Lap(year, "Rebuild cluster index");
   db_.authors.ComputeReputations(n.author.span(), db_.csr);
+#pragma omp parallel for schedule(static)
   for (size_t i = 0; i < count; ++i) {
     size_t v = static_cast<size_t>(batch.first_id) + i;
     n.initial_author_reputation[v] = db_.authors.Reputation(n.author[v]);
@@ -554,6 +645,7 @@ void ABM::WriteCheckpoint(const char *reason) {
 }
 
 void ABM::Export() {
+  scores_.Release();
   if (!coordinator_.IsMaster()) return;
   auto t0 = std::chrono::steady_clock::now();
   for (const std::string &path : {config_.output_file, config_.auxiliary_information_file}) {

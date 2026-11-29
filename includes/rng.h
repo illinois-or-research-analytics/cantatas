@@ -21,6 +21,7 @@ enum class Stream : uint64_t {
   AgentCreation = 3,
   Agent = 4,
   IngestAuthorOrder = 5,
+  AgentCreationAttr = 6,
 };
 
 // SplitMix64 finalizer: strong avalanche for deriving independent seeds.

@@ -6,8 +6,10 @@
 #include <charconv>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace ladybug {
@@ -22,11 +24,11 @@ public:
     out_.append(buf, r.ptr);
     return *this;
   }
-  // Same text as std::ostream << double with default precision (%g, 6 digits).
+  // Same format as %g with 6 significant digits, lock-free via std::to_chars.
   Line &Real(double v) {
     char buf[32];
-    int len = std::snprintf(buf, sizeof(buf), "%g", v);
-    out_.append(buf, static_cast<size_t>(len));
+    auto r = std::to_chars(buf, buf + sizeof(buf), v, std::chars_format::general, 6);
+    out_.append(buf, r.ptr);
     return *this;
   }
   Line &Str(const char *s) {
@@ -43,7 +45,8 @@ private:
   std::string &out_;
 };
 
-// Formats [0, num_items) in parallel blocks and writes them in order.
+// Formats [0, num_items) in parallel blocks and pipelines formatting with
+// background disk writes using double-buffered batches.
 template <typename Format>
 void WriteInBlocks(const std::string &path, const std::string &header, size_t num_items,
                    size_t items_per_block, Format &&format) {
@@ -51,30 +54,69 @@ void WriteInBlocks(const std::string &path, const std::string &header, size_t nu
   if (f == nullptr) {
     throw std::runtime_error("Cannot open " + path + " for writing");
   }
-  std::setvbuf(f, nullptr, _IOFBF, 16 << 20);
-  std::fwrite(header.data(), 1, header.size(), f);
+  std::setvbuf(f, nullptr, _IOFBF, 32 << 20);
+  if (std::fwrite(header.data(), 1, header.size(), f) != header.size()) {
+    std::fclose(f);
+    throw std::runtime_error("Write failed for " + path);
+  }
 
   const size_t num_blocks = (num_items + items_per_block - 1) / items_per_block;
   const size_t batch = static_cast<size_t>(std::max(1, omp_get_max_threads())) * 4;
-  std::vector<std::string> buffers(batch);
-  for (size_t first = 0; first < num_blocks; first += batch) {
-    size_t count = std::min(batch, num_blocks - first);
+  std::vector<std::string> front(batch);
+  std::vector<std::string> back(batch);
+  std::exception_ptr write_err;
+  std::thread writer;
+
+  auto flush_async = [&](size_t count) {
+    if (writer.joinable()) {
+      writer.join();
+    }
+    if (write_err) {
+      std::rethrow_exception(write_err);
+    }
+    front.swap(back);
+    writer = std::thread([&, count]() {
+      try {
+        for (size_t b = 0; b < count; ++b) {
+          if (std::fwrite(back[b].data(), 1, back[b].size(), f) != back[b].size()) {
+            throw std::runtime_error("Write failed for " + path);
+          }
+        }
+      } catch (...) {
+        write_err = std::current_exception();
+      }
+    });
+  };
+
+  try {
+    for (size_t first = 0; first < num_blocks; first += batch) {
+      size_t count = std::min(batch, num_blocks - first);
 #pragma omp parallel for schedule(dynamic, 1)
-    for (size_t b = 0; b < count; ++b) {
-      std::string &buf = buffers[b];
-      buf.clear();
-      size_t lo = (first + b) * items_per_block;
-      size_t hi = std::min(num_items, lo + items_per_block);
-      for (size_t i = lo; i < hi; ++i) {
-        format(i, buf);
+      for (size_t b = 0; b < count; ++b) {
+        std::string &buf = front[b];
+        buf.clear();
+        size_t lo = (first + b) * items_per_block;
+        size_t hi = std::min(num_items, lo + items_per_block);
+        for (size_t i = lo; i < hi; ++i) {
+          format(i, buf);
+        }
       }
+      flush_async(count);
     }
-    for (size_t b = 0; b < count; ++b) {
-      if (std::fwrite(buffers[b].data(), 1, buffers[b].size(), f) != buffers[b].size()) {
-        std::fclose(f);
-        throw std::runtime_error("Write failed for " + path);
-      }
+  } catch (...) {
+    if (writer.joinable()) {
+      writer.join();
     }
+    std::fclose(f);
+    throw;
+  }
+
+  if (writer.joinable()) {
+    writer.join();
+  }
+  if (write_err) {
+    std::fclose(f);
+    std::rethrow_exception(write_err);
   }
   if (std::fclose(f) != 0) {
     throw std::runtime_error("Close failed for " + path);

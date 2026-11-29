@@ -11,7 +11,35 @@
 
 namespace ladybug {
 
+void AuthorRegistry::PrepareYear(int current_year) {
+  if (cached_year_ == current_year && active_end_.size() == buckets_.size()) {
+    return;
+  }
+  const bool incremental =
+      (current_year > cached_year_) && (active_end_.size() == buckets_.size());
+  if (!incremental) {
+    active_end_.resize(buckets_.size());
+  }
+  for (size_t k = 0; k < buckets_.size(); ++k) {
+    auto &b = buckets_[k];
+    size_t limit = incremental ? std::min(active_end_[k], b.size()) : b.size();
+    size_t write = 0;
+    for (size_t i = 0; i < limit; ++i) {
+      int32_t a = b[i];
+      if (current_year - birth_year_[a] < max_lifetime_) {
+        if (write != i) {
+          std::swap(b[write], b[i]);
+        }
+        ++write;
+      }
+    }
+    active_end_[k] = write;
+  }
+  cached_year_ = current_year;
+}
+
 int32_t AuthorRegistry::NextAuthor(int current_year, pcg32 &rng) {
+  PrepareYear(current_year);
   const size_t one_paper = Bucket(1).size();
   bool found_valid_place = false;
   size_t proposed = 2;
@@ -34,47 +62,39 @@ int32_t AuthorRegistry::NextAuthor(int current_year, pcg32 &rng) {
 
   if (found_valid_place) {
     std::vector<int32_t> &candidates = Bucket(proposed - 1);
-    if (!candidates.empty()) {
-      auto active = [&](int32_t author) {
-        return current_year - birth_year_[author] < max_lifetime_;
-      };
-      int32_t chosen = -1;
-      size_t chosen_index = 0;
-      std::uniform_int_distribution<size_t> pick(0, candidates.size() - 1);
-      // Rejection sampling first; it is uniform over active authors.
-      for (int attempt = 0; attempt < 32; ++attempt) {
-        size_t idx = pick(rng);
-        if (active(candidates[idx])) {
-          chosen = candidates[idx];
-          chosen_index = idx;
-          break;
-        }
+    const size_t active_n = active_end_[proposed - 1];
+    if (active_n > 0) {
+      std::uniform_int_distribution<size_t> pick(0, active_n - 1);
+      const size_t idx = pick(rng);
+      const int32_t chosen = candidates[idx];
+      // Remove from active prefix of candidates while keeping [0, active_n - 1) active.
+      candidates[idx] = candidates[active_n - 1];
+      candidates[active_n - 1] = candidates.back();
+      candidates.pop_back();
+      active_end_[proposed - 1] = active_n - 1;
+
+      std::vector<int32_t> &dest = Bucket(proposed);
+      const size_t dest_active = active_end_[proposed];
+      dest.push_back(chosen);
+      if (dest_active + 1 < dest.size()) {
+        std::swap(dest[dest_active], dest.back());
       }
-      if (chosen < 0) {
-        std::vector<size_t> valid;
-        for (size_t i = 0; i < candidates.size(); ++i) {
-          if (active(candidates[i])) {
-            valid.push_back(i);
-          }
-        }
-        if (!valid.empty()) {
-          std::uniform_int_distribution<size_t> vpick(0, valid.size() - 1);
-          chosen_index = valid[vpick(rng)];
-          chosen = candidates[chosen_index];
-        }
-      }
-      if (chosen >= 0) {
-        candidates[chosen_index] = candidates.back();
-        candidates.pop_back();
-        Bucket(proposed).push_back(chosen);
-        return chosen;
-      }
+      active_end_[proposed] = dest_active + 1;
+      return chosen;
     }
   }
 
   int32_t author = next_author_id_++;
-  Bucket(1).push_back(author);
   birth_year_.push_back(static_cast<int16_t>(current_year));
+  std::vector<int32_t> &b1 = Bucket(1);
+  b1.push_back(author);
+  if (max_lifetime_ > 0) {
+    const size_t b1_active = active_end_[1];
+    if (b1_active + 1 < b1.size()) {
+      std::swap(b1[b1_active], b1.back());
+    }
+    active_end_[1] = b1_active + 1;
+  }
   return author;
 }
 
@@ -114,11 +134,15 @@ void AuthorRegistry::ComputeReputations(std::span<const int32_t> paper_author,
   {
     Column<uint64_t> cursor;
     cursor.ResizeUninitialized(num_authors);
-    std::copy(off, off + num_authors, cursor.data());
+    std::memcpy(cursor.data(), off, num_authors * sizeof(uint64_t));
+    uint64_t *cur = cursor.data();
+    uint32_t *deg = degrees.data();
+#pragma omp parallel for schedule(static)
     for (size_t p = 0; p < num_papers; ++p) {
       int32_t a = paper_author[p];
       if (a >= 0) {
-        degrees[cursor[a]++] = csr.InDegree(static_cast<int32_t>(p));
+        uint64_t pos = __atomic_fetch_add(&cur[a], 1, __ATOMIC_RELAXED);
+        deg[pos] = csr.InDegree(static_cast<int32_t>(p));
       }
     }
   }

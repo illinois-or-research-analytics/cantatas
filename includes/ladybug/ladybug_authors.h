@@ -5,6 +5,7 @@
 #include "pcg_random.hpp"
 
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <vector>
 
@@ -58,22 +59,31 @@ public:
   const std::vector<int16_t> &BirthYears() const noexcept { return birth_year_; }
   const std::vector<int32_t> &Reputations() const noexcept { return reputation_; }
   const std::vector<std::vector<int32_t>> &Buckets() const noexcept { return buckets_; }
-  void SetNextAuthorId(int32_t id) noexcept { next_author_id_ = id; }
+  void SetNextAuthorId(int32_t id) noexcept {
+    next_author_id_ = id;
+    active_end_.clear();
+    cached_year_ = std::numeric_limits<int>::min();
+  }
 
 private:
+  void PrepareYear(int current_year);
+
   std::vector<int32_t> &Bucket(size_t count) {
     if (buckets_.size() <= count) {
       buckets_.resize(count + 1);
+      active_end_.resize(count + 1, 0);
     }
     return buckets_[count];
   }
 
   int max_lifetime_ = 30;
   int lotka_exponent_ = 2;
+  int cached_year_ = std::numeric_limits<int>::min();
   int32_t next_author_id_ = 0;
   std::vector<int16_t> birth_year_;                // per author
   std::vector<int32_t> reputation_;                // per author (h-index)
   std::vector<std::vector<int32_t>> buckets_;      // buckets_[k]: authors with k papers
+  std::vector<size_t> active_end_;                 // buckets_[k][0..active_end_[k]) are active in cached_year_
 };
 
 } // namespace ladybug

@@ -122,30 +122,80 @@ void BidirectionalCSR::MergeInEdges(std::span<const int32_t> sources,
   new_offsets[n] = 0;
   ExclusiveScanInPlace(new_offsets.data(), n + 1);
 
-  // 3. Copy existing rows into the new layout (double buffer).
-  Column<int32_t> new_sources;
-  new_sources.ResizeUninitialized(bwd_sources_.size() + m);
-  const int32_t *old_src = bwd_sources_.data();
-  int32_t *dst_src = new_sources.data();
-#pragma omp parallel for schedule(dynamic, 4096)
-  for (size_t v = 0; v < n; ++v) {
-    uint64_t len = old_off[v + 1] - old_off[v];
-    if (len > 0) {
-      std::memcpy(dst_src + new_offsets[v], old_src + old_off[v], len * sizeof(int32_t));
+  // 3. Relocate existing rows right-to-left in-place using a bounded staging
+  //    buffer (avoids allocating a full second copy of bwd_sources_).
+  const uint64_t old_m = bwd_sources_.size();
+  bwd_sources_.ResizeUninitialized(old_m + m);
+  int32_t *data = bwd_sources_.data();
+  const uint64_t *new_off = new_offsets.data();
+
+  if (old_m > 0) {
+    constexpr uint64_t kChunkEdges = uint64_t{16} << 20; // ~64 MB staging buffer
+    std::vector<size_t> bounds;
+    bounds.push_back(0);
+    uint64_t acc = 0;
+    for (size_t v = 0; v < n; ++v) {
+      uint64_t len = old_off[v + 1] - old_off[v];
+      if (acc > 0 && acc + len > kChunkEdges) {
+        bounds.push_back(v);
+        acc = 0;
+      }
+      acc += len;
+    }
+    bounds.push_back(n);
+
+    std::vector<int32_t> tmp;
+    for (size_t c = bounds.size() - 1; c-- > 0;) {
+      const size_t r_lo = bounds[c];
+      const size_t r_hi = bounds[c + 1];
+      const uint64_t chunk_start = old_off[r_lo];
+      const uint64_t chunk_end = old_off[r_hi];
+      const size_t chunk_len = static_cast<size_t>(chunk_end - chunk_start);
+      if (chunk_len == 0) {
+        continue;
+      }
+      // If nothing up through r_hi received new edges, rows <= r_hi did not shift.
+      if (new_off[r_hi] == chunk_end) {
+        break;
+      }
+      if (tmp.size() < chunk_len) {
+        tmp.resize(chunk_len);
+      }
+      if (chunk_len >= (size_t{1} << 18)) {
+        constexpr size_t kBlock = size_t{1} << 16;
+        const size_t blocks = (chunk_len + kBlock - 1) / kBlock;
+#pragma omp parallel for schedule(static)
+        for (size_t b = 0; b < blocks; ++b) {
+          size_t off = b * kBlock;
+          size_t len = std::min(kBlock, chunk_len - off);
+          std::memcpy(tmp.data() + off, data + chunk_start + off, len * sizeof(int32_t));
+        }
+      } else {
+        std::memcpy(tmp.data(), data + chunk_start, chunk_len * sizeof(int32_t));
+      }
+#pragma omp parallel for schedule(dynamic, 1024)
+      for (size_t v = r_lo; v < r_hi; ++v) {
+        uint64_t len = old_off[v + 1] - old_off[v];
+        if (len > 0) {
+          std::memcpy(data + new_off[v], tmp.data() + (old_off[v] - chunk_start),
+                      len * sizeof(int32_t));
+        }
+      }
     }
   }
 
-  // 4. Append the new in-edges after each row's existing entries, in input order.
+  // 4. Append new in-edges after each row's existing entries, preserving input order.
 #pragma omp parallel for schedule(static)
   for (size_t v = 0; v < n; ++v) {
     added_ptr[v] = static_cast<uint32_t>(old_off[v + 1] - old_off[v]);
   }
-  for (size_t i = 0; i < m; ++i) {
-    int32_t v = targets[i];
-    dst_src[new_offsets[v] + added_ptr[v]++] = sources[i];
-  }
+  ParallelBucketedForEach(
+      m, n, 8, [&](size_t i) { return targets[i]; },
+      [&](size_t i) {
+        int32_t v = targets[i];
+        data[new_off[v] + added_ptr[v]++] = sources[i];
+      });
 
-  bwd_sources_ = std::move(new_sources);
   bwd_offsets_ = std::move(new_offsets);
 }
 

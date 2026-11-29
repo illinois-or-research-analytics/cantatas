@@ -1,4 +1,4 @@
-foreach(test_name test_csr test_ingest_snapshot test_neighborhood test_hash_set)
+foreach(test_name test_csr test_ingest_snapshot test_neighborhood test_hash_set test_folkvangr_opt)
     add_executable(${test_name} ${test_name}.cpp)
     target_link_libraries(${test_name} PRIVATE cantatas_core)
     target_include_directories(${test_name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
