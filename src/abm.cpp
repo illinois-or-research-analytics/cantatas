@@ -89,7 +89,7 @@ bool ABM::Initialize(ResumeMode resume) {
     std::filesystem::create_directories(log_path.parent_path());
   }
   logger_.Init(log_path.string(), log_path.string() + "_timing", config_.log_level, resuming);
-  logger_.Write(std::string("CantataS 9.0.0 starting (") + (resuming ? "resume" : "new run") + ", " +
+  logger_.Write(std::string("CantataS 9.1.0 starting (") + (resuming ? "resume" : "new run") + ", " +
                 std::to_string(coordinator_.WorldSize()) + " rank(s), " + std::to_string(config_.num_processors) +
                 " threads per rank)");
   db_.authors.Configure(config_.author_max_lifetime);

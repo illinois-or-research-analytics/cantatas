@@ -4,7 +4,7 @@ if("${CMAKE_BINARY_DIR}" STREQUAL "${CMAKE_SOURCE_DIR}")
     message(FATAL_ERROR "In-source builds are not allowed. Use a separate build directory.")
 endif()
 
-project(abm VERSION 9.0.0 LANGUAGES C CXX)
+project(abm VERSION 9.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

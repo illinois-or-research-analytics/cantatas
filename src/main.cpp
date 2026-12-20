@@ -11,7 +11,7 @@ int main(int argc, char *argv[]) {
   distributed::ClusterCoordinator coordinator;
   coordinator.Init(argc, argv);
 
-  argparse::ArgumentParser program("abm", "9.0.0");
+  argparse::ArgumentParser program("abm", "9.1.0");
   program.add_description("CantataS: community-aware agent-based citation simulator");
   program.add_argument("--config").required().help(".ini configuration file (example in docs/)");
   program.add_argument("--resume")
